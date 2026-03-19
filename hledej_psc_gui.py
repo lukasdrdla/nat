@@ -5,6 +5,11 @@ GUI aplikace pro hledání osob podle PSČ z HTML tabulky.
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import re
+import json
+import threading
+import urllib.request
+import urllib.error
+from datetime import datetime, date
 from bs4 import BeautifulSoup
 
 class PSCHledacApp:
@@ -51,6 +56,34 @@ class PSCHledacApp:
         ttk.Checkbutton(filter_frame, text="76x xx (Zlín, Kroměříž)", variable=self.psc_76).pack(side=tk.LEFT, padx=10)
         ttk.Checkbutton(filter_frame, text="68x xx (Hodonín, Uherské Hradiště)", variable=self.psc_68).pack(side=tk.LEFT, padx=10)
 
+        # --- Filtr datumu ---
+        date_frame = ttk.LabelFrame(main_frame, text="Filtr Datum od", padding="5")
+        date_frame.pack(fill=tk.X, pady=(0, 10))
+
+        ttk.Label(date_frame, text="Od:").pack(side=tk.LEFT, padx=(10, 5))
+        self.datum_od = ttk.Entry(date_frame, width=12)
+        self.datum_od.pack(side=tk.LEFT, padx=(0, 20))
+
+        ttk.Label(date_frame, text="Do:").pack(side=tk.LEFT, padx=(0, 5))
+        self.datum_do = ttk.Entry(date_frame, width=12)
+        self.datum_do.pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Label(date_frame, text="(formát: DD.MM.YYYY)").pack(side=tk.LEFT, padx=(10, 0))
+
+        # --- Filtr věku přes ARES ---
+        age_frame = ttk.LabelFrame(main_frame, text="Filtr věku přes ARES (živnostenský rejstřík)", padding="5")
+        age_frame.pack(fill=tk.X, pady=(0, 10))
+
+        self.filtr_vek = tk.BooleanVar(value=False)
+        ttk.Checkbutton(age_frame, text="Filtrovat věk", variable=self.filtr_vek).pack(side=tk.LEFT, padx=10)
+
+        ttk.Label(age_frame, text="Max. věk:").pack(side=tk.LEFT, padx=(10, 5))
+        self.max_vek = ttk.Entry(age_frame, width=5)
+        self.max_vek.insert(0, "30")
+        self.max_vek.pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Label(age_frame, text="let (pomalejší — dotazuje ARES pro každé IČO)").pack(side=tk.LEFT, padx=(5, 0))
+
         # --- Tlačítka ---
         button_frame = ttk.Frame(main_frame)
         button_frame.pack(fill=tk.X, pady=(0, 10))
@@ -79,6 +112,12 @@ class PSCHledacApp:
         self.output_text.pack(fill=tk.BOTH, expand=True)
         output_scroll.config(command=self.output_text.yview)
 
+        # --- Progress bar ---
+        self.progress_var = tk.DoubleVar(value=0)
+        self.progress_bar = ttk.Progressbar(main_frame, variable=self.progress_var, maximum=100)
+        self.progress_bar.pack(fill=tk.X, pady=(0, 5))
+        self.progress_bar.pack_forget()  # Skrytý dokud není potřeba
+
         # --- Statistiky ---
         self.stats_label = ttk.Label(main_frame, text="Celkem: 0 osob", font=("Arial", 10))
         self.stats_label.pack(anchor=tk.W, pady=(0, 10))
@@ -96,6 +135,30 @@ class PSCHledacApp:
         csv_btn = ttk.Button(export_frame, text="📄 Export do CSV", command=self.export_csv)
         csv_btn.pack(side=tk.LEFT)
 
+    def zjisti_vek_ares(self, ico):
+        """Zjistí věk osoby přes ARES živnostenský rejstřík. Vrací věk nebo None."""
+        try:
+            url = f'https://ares.gov.cz/ekonomicke-subjekty-v-be/rest/ekonomicke-subjekty-rzp/{ico}'
+            req = urllib.request.Request(url, headers={
+                'Accept': 'application/json',
+                'User-Agent': 'Mozilla/5.0'
+            })
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read())
+                for zaznam in data.get('zaznamy', []):
+                    osoba = zaznam.get('osobaPodnikatel', {})
+                    datum_str = osoba.get('datumNarozeni')
+                    if datum_str:
+                        narozeni = datetime.strptime(datum_str, "%Y-%m-%d").date()
+                        dnes = date.today()
+                        vek = dnes.year - narozeni.year - (
+                            (dnes.month, dnes.day) < (narozeni.month, narozeni.day)
+                        )
+                        return vek
+        except Exception:
+            pass
+        return None
+
     def zpracuj_html(self):
         """Zpracuje vložené HTML a najde osoby podle PSČ."""
         html = self.input_text.get("1.0", tk.END).strip()
@@ -108,7 +171,6 @@ class PSCHledacApp:
             soup = BeautifulSoup(html, 'html.parser')
             rows = soup.find_all('tr')
 
-            self.vysledky = []
             prefixes = []
 
             if self.psc_75.get():
@@ -122,25 +184,108 @@ class PSCHledacApp:
                 messagebox.showwarning("Upozornění", "Vyber alespoň jeden filtr PSČ!")
                 return
 
+            # Parsování filtrů datumu
+            datum_od_str = self.datum_od.get().strip()
+            datum_do_str = self.datum_do.get().strip()
+            datum_od_val = None
+            datum_do_val = None
+
+            try:
+                if datum_od_str:
+                    datum_od_val = datetime.strptime(datum_od_str, "%d.%m.%Y")
+                if datum_do_str:
+                    datum_do_val = datetime.strptime(datum_do_str, "%d.%m.%Y")
+            except ValueError:
+                messagebox.showwarning("Upozornění", "Neplatný formát datumu! Použij DD.MM.YYYY")
+                return
+
+            # Filtr věku
+            pouzit_ares = self.filtr_vek.get()
+            max_vek = 30
+            if pouzit_ares:
+                try:
+                    max_vek = int(self.max_vek.get().strip())
+                except ValueError:
+                    messagebox.showwarning("Upozornění", "Neplatný maximální věk!")
+                    return
+
+            # Najdi kandidáty (jméno + IČO)
+            kandidati = []
             for row in rows:
                 cells = row.find_all('td')
 
-                if len(cells) >= 6:
+                if len(cells) >= 7:
                     psc = cells[4].get_text(strip=True)
                     if any(psc.startswith(p) for p in prefixes):
+                        # Filtr datumu
+                        datum_text = cells[6].get_text(strip=True)
+                        try:
+                            datum_val = datetime.strptime(datum_text, "%d.%m.%Y")
+                        except ValueError:
+                            continue
+
+                        if datum_od_val and datum_val < datum_od_val:
+                            continue
+                        if datum_do_val and datum_val > datum_do_val:
+                            continue
+
                         link = cells[1].find('a')
                         if link:
                             jmeno = link.get_text(strip=True)
-                            self.vysledky.append(jmeno)
+                            ico = cells[0].get_text(strip=True)
+                            kandidati.append((jmeno, ico))
 
-            # Seřadit výsledky
-            self.vysledky = sorted(self.vysledky)
-
-            # Zobrazit výsledky
-            self.zobraz_vysledky()
+            if pouzit_ares and kandidati:
+                # Spustit ARES kontrolu v pozadí aby GUI nezamrzlo
+                self.progress_bar.pack(fill=tk.X, pady=(0, 5), before=self.stats_label)
+                self.progress_var.set(0)
+                self.stats_label.config(text=f"Kontroluji věk přes ARES: 0/{len(kandidati)}...")
+                threading.Thread(
+                    target=self._ares_filtr_thread,
+                    args=(kandidati, max_vek),
+                    daemon=True
+                ).start()
+            else:
+                self.vysledky = sorted([jmeno for jmeno, ico in kandidati])
+                self.zobraz_vysledky()
 
         except Exception as e:
             messagebox.showerror("Chyba", f"Nastala chyba při zpracování:\n{str(e)}")
+
+    def _ares_filtr_thread(self, kandidati, max_vek):
+        """Vlákno pro kontrolu věku přes ARES."""
+        vysledky = []
+        celkem = len(kandidati)
+        bez_udaju = 0
+
+        for i, (jmeno, ico) in enumerate(kandidati):
+            vek = self.zjisti_vek_ares(ico)
+            if vek is not None:
+                if vek <= max_vek:
+                    vysledky.append(f"{jmeno} (věk: {vek})")
+            else:
+                bez_udaju += 1
+                vysledky.append(f"{jmeno} (věk: neznámý)")
+
+            # Aktualizuj progress v hlavním vlákně
+            self.root.after(0, self._aktualizuj_progress, i + 1, celkem)
+
+        self.vysledky = sorted(vysledky)
+        self.root.after(0, self._dokonci_ares, bez_udaju)
+
+    def _aktualizuj_progress(self, hotovo, celkem):
+        """Aktualizuje progress bar."""
+        self.progress_var.set((hotovo / celkem) * 100)
+        self.stats_label.config(text=f"Kontroluji věk přes ARES: {hotovo}/{celkem}...")
+
+    def _dokonci_ares(self, bez_udaju):
+        """Dokončí zpracování po ARES kontrole."""
+        self.progress_bar.pack_forget()
+        self.zobraz_vysledky()
+        if bez_udaju > 0:
+            self.stats_label.config(
+                text=f"{self.stats_label.cget('text')} (u {bez_udaju} osob nebyl věk nalezen)"
+            )
 
     def zobraz_vysledky(self):
         """Zobrazí výsledky v textovém poli."""
@@ -220,6 +365,7 @@ class PSCHledacApp:
             # Nastavit šířku sloupců
             ws.column_dimensions['A'].width = 8
             ws.column_dimensions['B'].width = 35
+            
 
             wb.save(filepath)
             messagebox.showinfo("Hotovo", f"Exportováno do:\n{filepath}")
